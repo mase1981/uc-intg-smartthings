@@ -34,6 +34,8 @@ class SmartThingsDevice(PollingDevice):
         self.client.set_token_refresh_callback(self._on_token_refresh)
 
         self._is_connected = False
+        self._connect_lock = asyncio.Lock()
+        self._retry_task: asyncio.Task | None = None
         self._devices_cache: dict[str, dict] = {}
         self._device_status_cache: dict[str, dict] = {}
         self._rooms_cache: dict[str, str] = {}
@@ -116,6 +118,22 @@ class SmartThingsDevice(PollingDevice):
             self.config.refresh_token = refresh_token
             self.config.expires_at = expires_at
 
+    async def connect(self) -> bool:
+        async with self._connect_lock:
+            ok = await super().connect()
+        if not ok and (self._retry_task is None or self._retry_task.done()):
+            self._retry_task = asyncio.create_task(self._retry_connect())
+        return ok
+
+    async def _retry_connect(self) -> None:
+        delay = 30
+        while True:
+            await asyncio.sleep(delay)
+            async with self._connect_lock:
+                if await super().connect():
+                    return
+            delay = min(delay * 2, 900)
+
     async def establish_connection(self) -> None:
         """Connect to SmartThings API and populate caches."""
         _LOG.info("Connecting to SmartThings for location: %s", self.config.name)
@@ -161,9 +179,13 @@ class SmartThingsDevice(PollingDevice):
     async def disconnect(self) -> None:
         """Disconnect from SmartThings."""
         _LOG.info("Disconnecting from SmartThings")
-        self._is_connected = False
-        await self.client.close()
-        await super().disconnect()
+        if self._retry_task is not None:
+            self._retry_task.cancel()
+            self._retry_task = None
+        async with self._connect_lock:
+            self._is_connected = False
+            await self.client.close()
+            await super().disconnect()
 
     async def _poll_all_device_status(self) -> None:
         """Poll status for all configured devices."""
